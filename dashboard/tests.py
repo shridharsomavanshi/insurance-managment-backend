@@ -513,5 +513,72 @@ class EntryDateAttributionAndDiscountTests(APITestCase):
             float(kpis["today_received"]) + float(kpis["today_discount"]) + float(kpis["total_outstanding"])
         )
 
+    def test_dashboard_filters_by_policy_start_date_not_entry_date(self):
+        """
+        Verify that DashboardSummaryView (KPIs, payment status, company-wise summary)
+        and DashboardBusinessSummaryView filter/aggregate by policy_start_date
+        when entry_date and policy_start_date fall in different months.
+        """
+        entry_d = timezone.datetime(2026, 4, 25).date()
+        start_d = timezone.datetime(2026, 5, 5).date()
+        expiry_d = timezone.datetime(2027, 5, 4).date()
+
+        record = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=self.vehicle,
+            insurance_company=self.company,
+            policy_number="POL-START-DATE-555",
+            entry_date=entry_d,
+            policy_start_date=start_d,
+            policy_expiry_date=expiry_d,
+            total_premium=Decimal("12000.00"),
+            discount=Decimal("0.00"),
+        )
+        Payment.objects.create(
+            insurance_record=record,
+            amount=Decimal("7000.00"),
+            discount=Decimal("0.00"),
+            payment_date=entry_d,
+            payment_method="Cash",
+        )
+
+        # Filtering for April (entry_date month) must NOT include this record
+        april_res = self.client.get(
+            "/api/dashboard/summary/?start_date=2026-04-01&end_date=2026-04-30"
+        )
+        self.assertEqual(april_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(april_res.data["kpis"]["today_entries"], 0)
+        self.assertEqual(float(april_res.data["kpis"]["today_premium"]), 0.0)
+        self.assertEqual(april_res.data["payment_status_summary"]["total_policies"], 0)
+        self.assertEqual(april_res.data["company_wise_summary"], [])
+
+        # Filtering for May (policy_start_date month) MUST include this record across all sections
+        may_res = self.client.get(
+            "/api/dashboard/summary/?start_date=2026-05-01&end_date=2026-05-31"
+        )
+        self.assertEqual(may_res.status_code, status.HTTP_200_OK)
+        may_kpis = may_res.data["kpis"]
+        self.assertEqual(may_kpis["today_entries"], 1)
+        self.assertEqual(float(may_kpis["today_premium"]), 12000.0)
+        self.assertEqual(float(may_kpis["today_received"]), 7000.0)
+        self.assertEqual(float(may_kpis["total_outstanding"]), 5000.0)
+        self.assertEqual(may_res.data["payment_status_summary"]["total_policies"], 1)
+        self.assertEqual(may_res.data["payment_status_summary"]["partial"]["count"], 1)
+        self.assertEqual(len(may_res.data["company_wise_summary"]), 1)
+        self.assertEqual(float(may_res.data["company_wise_summary"][0]["total_premium"]), 12000.0)
+        self.assertEqual(float(may_res.data["company_wise_summary"][0]["premium_collected"]), 7000.0)
+
+        # Business Summary 6-month chart must place it in 2026-05, not 2026-04
+        bs_res = self.client.get(
+            "/api/dashboard/business-summary/?start_month=2026-01&end_month=2026-06"
+        )
+        self.assertEqual(bs_res.status_code, status.HTTP_200_OK)
+        by_month = {item["month_key"]: item for item in bs_res.data["business_summary"]}
+        self.assertEqual(by_month["2026-04"]["premium_collected"], 0.0)
+        self.assertEqual(by_month["2026-04"]["outstanding"], 0.0)
+        self.assertEqual(by_month["2026-05"]["premium_collected"], 7000.0)
+        self.assertEqual(by_month["2026-05"]["outstanding"], 5000.0)
+
+
 
 

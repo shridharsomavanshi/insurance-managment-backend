@@ -136,20 +136,20 @@ def calculate_business_summary(
     range_start = month_slots[0]["start"]
     range_end = month_slots[-1]["end"]
 
-    # Aggregate records in range by entry date with their paid sum
-    # All payments for a policy map back to the month of the policy's entry_date
+    # Aggregate records in range by policy start date with their paid sum
+    # All payments for a policy map back to the month of the policy's policy_start_date
     records_in_range = (
-        InsuranceRecord.objects.filter(entry_date__gte=range_start, entry_date__lte=range_end)
+        InsuranceRecord.objects.filter(policy_start_date__gte=range_start, policy_start_date__lte=range_end)
         .annotate(
             paid_total=Coalesce(Sum("payments__amount", filter=Q(payments__deleted_at__isnull=True)), Decimal("0.00"), output_field=DecimalField())
         )
-        .values("entry_date", "total_premium", "discount", "paid_total")
+        .values("policy_start_date", "total_premium", "discount", "paid_total")
     )
 
     records_by_month_key = {}
     for r in records_in_range:
-        e_date = r["entry_date"]
-        key = f"{e_date.year}-{e_date.month:02d}"
+        s_date = r["policy_start_date"]
+        key = f"{s_date.year}-{s_date.month:02d}"
         if key not in records_by_month_key:
             records_by_month_key[key] = {
                 "premium": Decimal("0.00"),
@@ -259,7 +259,7 @@ class DashboardSummaryView(APIView):
         all_outstanding = float(all_outstanding_dec)
 
         if not is_all_time and start_date and end_date:
-            period_records = InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
+            period_records = InsuranceRecord.objects.filter(policy_start_date__gte=start_date, policy_start_date__lte=end_date)
 
             entries_count = period_records.count()
             period_premium_aggr = period_records.aggregate(
@@ -272,13 +272,13 @@ class DashboardSummaryView(APIView):
             )
             period_discount = float(period_discount_aggr["total"] or Decimal("0.00"))
 
-            # Received payments anchored to records entered in this period (regardless of when paid)
+            # Received payments anchored to records whose policy starts in this period (regardless of when paid)
             period_received_aggr = period_records.aggregate(
                 total=Coalesce(Sum("payments__amount", filter=Q(payments__deleted_at__isnull=True)), Decimal("0.00"), output_field=DecimalField())
             )
             period_received = float(period_received_aggr["total"] or Decimal("0.00"))
 
-            # Outstanding for the records created in this period: Total Premium - Discount - Received
+            # Outstanding for the records whose policy starts in this period: Total Premium - Discount - Received
             period_outstanding = float(
                 max(
                     Decimal("0.00"),
@@ -336,7 +336,7 @@ class DashboardSummaryView(APIView):
         # 3. Payment Status Summary (Donut Chart: Paid, Partial, Outstanding)
         # ---------------------------------------------------------------------
         if not is_all_time and start_date and end_date:
-            base_status_records = InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
+            base_status_records = InsuranceRecord.objects.filter(policy_start_date__gte=start_date, policy_start_date__lte=end_date)
         else:
             base_status_records = InsuranceRecord.objects.all()
 
@@ -406,9 +406,9 @@ class DashboardSummaryView(APIView):
             insurance_record__deleted_at__isnull=True,
         )
         if not is_all_time and start_date and end_date:
-            company_records = company_records.filter(entry_date__range=(start_date, end_date))
+            company_records = company_records.filter(policy_start_date__range=(start_date, end_date))
             company_payments = company_payments.filter(
-                insurance_record__entry_date__range=(start_date, end_date)
+                insurance_record__policy_start_date__range=(start_date, end_date)
             )
             context_premium = period_premium if period_premium > 0 else 1.0
         else:
