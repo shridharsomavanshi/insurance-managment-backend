@@ -261,3 +261,75 @@ class RenewalTests(TestCase):
     def test_webhook_signature_rejects_forged_events(self):
         response = self.client.post("/api/whatsapp/webhook/", {"entry": []}, format="json")
         self.assertEqual(response.status_code, 403)
+
+    @patch("whatsapp_integration.renewals.requests.get")
+    @patch("whatsapp_integration.renewals.requests.post")
+    def test_custom_renewal_template_names_validation_and_dispatch(self, post, get):
+        res = self.client.put("/api/whatsapp/config/", {
+            "renewal_template_names": {"30": "  custom_30d_renewal  ", "0": "custom_0d_expiry"}
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        names = res.data["data"]["renewal_template_names"]
+        self.assertEqual(names["30"], "custom_30d_renewal")
+        self.assertEqual(names["0"], "custom_0d_expiry")
+        self.assertEqual(names["15"], "policy_renewal_reminder_15d")
+
+        for bad in [{"30": ""}, {"99": "invalid_stage"}, "not_a_dict"]:
+            self.assertFalse(WhatsAppConfigSerializer(
+                self.config, data={"renewal_template_names": bad}, partial=True
+            ).is_valid())
+
+        get.return_value = Mock(status_code=200, json=Mock(return_value={
+            "data": [{"name": "custom_30d_renewal", "status": "APPROVED", "language": "en"}]
+        }))
+        post.return_value = self.sent()
+        enqueue(self.record)
+        self.assertTrue(self.run_dispatch())
+        self.assertEqual(get.call_args.kwargs["params"]["name"], "custom_30d_renewal")
+        self.assertEqual(post.call_args.kwargs["json"]["template"]["name"], "custom_30d_renewal")
+        self.assertEqual(WhatsAppMessageLog.objects.get().template_name, "custom_30d_renewal")
+
+    @patch("whatsapp_integration.renewals.requests.get")
+    @patch("whatsapp_integration.renewals.requests.post")
+    def test_image_header_four_param_no_button_template_dispatch(self, post, get):
+        from pathlib import Path
+        import tempfile
+
+        self.config.renewal_template_names = {"30": "renewal_reminde_30day"}
+        self.config.save()
+
+        get.return_value = Mock(status_code=200, json=Mock(return_value={
+            "data": [{
+                "name": "renewal_reminde_30day",
+                "status": "APPROVED",
+                "language": "en",
+                "components": [
+                    {"type": "HEADER", "format": "IMAGE"},
+                    {"type": "BODY", "text": "Hello {{1}}, {{2}}, {{3}}, {{4}}"},
+                ],
+            }]
+        }))
+        media_resp = Mock(status_code=200, json=Mock(return_value={"id": "media.test.123"}))
+        send_resp = self.sent()
+        post.side_effect = [media_resp, send_resp]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "Shree-Enterprises_01_30-days.png").write_bytes(b"fake-png-bytes")
+            with patch("whatsapp_integration.renewals.RENEWAL_HEADER_DIR", tmp_path):
+                enqueue(self.record)
+                self.assertTrue(self.run_dispatch())
+
+        self.assertEqual(post.call_count, 2)
+        self.assertTrue(post.call_args_list[0].args[0].endswith("/phone/media"))
+        sent_payload = post.call_args_list[1].kwargs["json"]
+        components = sent_payload["template"]["components"]
+        self.assertEqual(components[0], {
+            "type": "header",
+            "parameters": [{"type": "image", "image": {"id": "media.test.123"}}],
+        })
+        self.assertEqual([p["text"] for p in components[1]["parameters"]],
+                         ["Customer", "TEST", "Insurer", self.record.policy_expiry_date.isoformat()])
+        self.assertEqual(len(components), 2)
+        self.assertEqual(WhatsAppMessageLog.objects.get().parameters["body"],
+                         ["Customer", "TEST", "Insurer", self.record.policy_expiry_date.isoformat()])

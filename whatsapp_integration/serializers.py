@@ -1,7 +1,7 @@
 from config.serializers import SoftDeleteModelSerializer
 from rest_framework import serializers
 from datetime import date
-from .models import WhatsAppConfig, WhatsAppMessageLog
+from .models import WhatsAppConfig, WhatsAppMessageLog, default_renewal_template_names
 from .renewals import readiness_issues
 
 
@@ -33,7 +33,8 @@ class WhatsAppConfigSerializer(SoftDeleteModelSerializer):
             "auto_send_payment_receipt",
             "renewal_enabled", "renewal_send_time", "renewal_skip_sundays",
             "renewal_skip_holidays", "renewal_holidays", "renewal_stages",
-            "renewal_daily_cap", "renewal_language",
+            "renewal_daily_cap", "renewal_language", "renewal_template_names",
+            "policy_use_header_image", "payment_use_header_image",
             "renewal_readiness_issues",
             "updated_at",
         ]
@@ -65,6 +66,39 @@ class WhatsAppConfigSerializer(SoftDeleteModelSerializer):
             raise serializers.ValidationError("Daily cap must be between 1 and 1000.")
         return value
 
+    def validate_renewal_template_names(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Use an object mapping renewal stages to template names.")
+        defaults = default_renewal_template_names()
+        merged = dict(defaults)
+        if self.instance and isinstance(self.instance.renewal_template_names, dict):
+            for k, v in self.instance.renewal_template_names.items():
+                if str(k) in defaults and isinstance(v, str) and v.strip():
+                    merged[str(k)] = v.strip()
+        for raw_key, raw_name in value.items():
+            key = str(raw_key)
+            if key not in defaults:
+                raise serializers.ValidationError(f"Unsupported renewal stage '{raw_key}'. Allowed: 30, 15, 7, 2, 0.")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise serializers.ValidationError(f"Template name for {key}-day stage cannot be empty.")
+            cleaned = raw_name.strip()
+            if len(cleaned) > 100:
+                raise serializers.ValidationError(f"Template name for {key}-day stage must be 100 characters or fewer.")
+            merged[key] = cleaned
+        return merged
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        defaults = default_renewal_template_names()
+        raw = data.get("renewal_template_names")
+        merged = dict(defaults)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if str(k) in defaults and isinstance(v, str) and v.strip():
+                    merged[str(k)] = v.strip()
+        data["renewal_template_names"] = merged
+        return data
+
     def get_masked_token(self, obj) -> str:
         tok = (obj.access_token or "").strip()
         if not tok:
@@ -86,6 +120,10 @@ class WhatsAppMessageLogSerializer(SoftDeleteModelSerializer):
     policy_number = serializers.CharField(source="insurance_record.policy_number", read_only=True, default="")
     vehicle_number = serializers.CharField(source="insurance_record.vehicle.vehicle_number", read_only=True, default="")
     formatted_date = serializers.DateTimeField(source="created_at", format="%Y-%m-%d %H:%M:%S", read_only=True)
+    delivery_confirmed = serializers.SerializerMethodField()
+    webhook_confirmed = serializers.SerializerMethodField()
+    meta_message_status = serializers.SerializerMethodField()
+    status_label = serializers.SerializerMethodField()
 
     class Meta:
         model = WhatsAppMessageLog
@@ -96,6 +134,10 @@ class WhatsAppMessageLogSerializer(SoftDeleteModelSerializer):
             "template_name",
             "parameters",
             "status",
+            "status_label",
+            "delivery_confirmed",
+            "webhook_confirmed",
+            "meta_message_status",
             "wamid",
             "request_payload",
             "response_payload",
@@ -112,6 +154,45 @@ class WhatsAppMessageLogSerializer(SoftDeleteModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+
+    def get_delivery_confirmed(self, obj) -> bool:
+        if obj.status in ("delivered", "read"):
+            return True
+        return any(
+            isinstance(ev, dict) and ev.get("status") in ("delivered", "read")
+            for ev in (obj.delivery_events or [])
+        )
+
+    def get_webhook_confirmed(self, obj) -> bool:
+        return bool(obj.delivery_events)
+
+    def get_meta_message_status(self, obj) -> str:
+        payload = obj.response_payload
+        if isinstance(payload, dict):
+            messages = payload.get("messages")
+            if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+                return str(messages[0].get("message_status") or "")
+        return ""
+
+    def get_status_label(self, obj) -> str:
+        if obj.status == "delivered":
+            return "Delivered"
+        if obj.status == "read":
+            return "Read"
+        if obj.status == "failed":
+            return "Failed"
+        if obj.status == "skipped":
+            return "Skipped"
+        if obj.status == "queued":
+            return "Queued"
+        if obj.status == "sent":
+            has_webhook_sent = any(
+                isinstance(ev, dict) and ev.get("status") == "sent"
+                for ev in (obj.delivery_events or [])
+            )
+            return "Sent (Pending Delivery)" if has_webhook_sent else "Accepted (Unconfirmed)"
+        return str(obj.status).title()
 
 
 class WhatsAppTestMessageSerializer(serializers.Serializer):

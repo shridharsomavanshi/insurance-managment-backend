@@ -10,6 +10,16 @@ def default_renewal_stages():
     return [30, 15, 7, 2, 0]
 
 
+def default_renewal_template_names():
+    return {
+        "30": "policy_renewal_reminder_30d",
+        "15": "policy_renewal_reminder_15d",
+        "7": "policy_renewal_reminder_7d",
+        "2": "policy_renewal_reminder_2d",
+        "0": "policy_renewal_reminder_0d",
+    }
+
+
 class WhatsAppConfig(SoftDeleteModel):
     """
     Configuration settings for Meta WhatsApp Cloud API.
@@ -99,7 +109,24 @@ class WhatsAppConfig(SoftDeleteModel):
     renewal_stages = models.JSONField(default=default_renewal_stages, blank=True)
     renewal_daily_cap = models.PositiveIntegerField(default=100)
     renewal_language = models.CharField(max_length=10, default="en")
+    renewal_template_names = models.JSONField(default=default_renewal_template_names, blank=True)
+    policy_use_header_image = models.BooleanField(
+        default=False,
+        help_text="Attach the general header image when sending the policy template.",
+    )
+    payment_use_header_image = models.BooleanField(
+        default=False,
+        help_text="Attach the general header image when sending the payment template.",
+    )
     renewal_last_attempt_at = models.DateTimeField(null=True, blank=True, editable=False)
+
+    def get_renewal_template_name(self, stage: int) -> str:
+        defaults = default_renewal_template_names()
+        configured = self.renewal_template_names if isinstance(self.renewal_template_names, dict) else {}
+        value = configured.get(str(stage)) or configured.get(stage)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return defaults.get(str(stage), f"policy_renewal_reminder_{stage}d")
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

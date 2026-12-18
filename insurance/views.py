@@ -1,6 +1,7 @@
 import datetime
 from datetime import timedelta
 from decimal import Decimal
+import logging
 from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -21,6 +22,8 @@ from .serializers import (
     InsuranceRecordDetailSerializer,
     InsuranceRecordListSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class StandardResultsSetPagination(PageNumberPagination):
@@ -281,7 +284,7 @@ class InsuranceRecordViewSet(viewsets.ModelViewSet):
             if wa_cfg.is_enabled and wa_cfg.auto_send_policy_creation:
                 WhatsAppClient.send_policy_issued_notification(record, async_send=True)
         except Exception:
-            pass
+            logger.exception("Failed to queue auto WhatsApp notification for record_id=%s", record.pk)
 
         detail_serializer = InsuranceRecordDetailSerializer(
             record, context={"request": request}
@@ -641,7 +644,7 @@ class InsuranceRecordViewSet(viewsets.ModelViewSet):
             if wa_cfg.is_enabled and wa_cfg.auto_send_policy_creation:
                 WhatsAppClient.send_policy_issued_notification(new_record, async_send=True)
         except Exception:
-            pass
+            logger.exception("Failed to queue auto WhatsApp notification for record_id=%s", record.pk)
 
         detail_serializer = InsuranceRecordDetailSerializer(
             new_record, context={"request": request}
@@ -835,7 +838,7 @@ class InsuranceRecordViewSet(viewsets.ModelViewSet):
                 if payment_instance:
                     WhatsAppClient.send_payment_received_notification(payment_instance, async_send=True)
         except Exception:
-            pass
+            logger.exception("Failed to queue auto WhatsApp notification for record_id=%s", record.pk)
 
         return Response(
             {

@@ -61,7 +61,8 @@ class WhatsAppConfigAdmin(SoftDeleteAdmin):
             },
         ),
         ("Renewal reminders", {"fields": ("renewal_enabled", "renewal_send_time", "renewal_skip_sundays",
-            "renewal_skip_holidays", "renewal_holidays", "renewal_stages", "renewal_daily_cap", "renewal_language")}),
+            "renewal_skip_holidays", "renewal_holidays", "renewal_stages", "renewal_daily_cap",
+            "renewal_language", "renewal_template_names", "policy_use_header_image", "payment_use_header_image")}),
     )
 
 

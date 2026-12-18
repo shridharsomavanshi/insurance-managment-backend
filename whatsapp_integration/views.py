@@ -26,7 +26,12 @@ from .serializers import (
     WhatsAppMessageLogSerializer,
     WhatsAppTestMessageSerializer,
 )
-from .services import WhatsAppClient, normalize_phone_number
+from .services import (
+    GENERAL_HEADER_IMAGE_PATH,
+    WhatsAppClient,
+    format_template_amount,
+    normalize_phone_number,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,9 +102,9 @@ class WhatsAppTestMessageView(APIView):
                 "POL-TEST-001",
                 "Test General Insurance",
                 "2026-12-31",
-                "INR 15,000.00",
-                "INR 5,000.00",
-                "INR 10,000.00",
+                format_template_amount(15000, config.policy_template_name),
+                format_template_amount(5000, config.policy_template_name),
+                format_template_amount(10000, config.policy_template_name),
             ]
             log = WhatsAppClient.send_template_message(
                 to_phone=target_phone,
@@ -107,16 +112,17 @@ class WhatsAppTestMessageView(APIView):
                 language_code=config.policy_template_language,
                 body_parameters=body_params,
                 message_type="TEST",
+                header_image_path=GENERAL_HEADER_IMAGE_PATH if config.policy_use_header_image else None,
             )
         elif test_type == "template_payment":
             body_params = [
                 "Test Customer",
                 "MH 12 AB 1234",
                 "RCP-TEST-99",
-                "INR 5,000.00",
+                format_template_amount(5000, config.payment_template_name),
                 "2026-09-25",
                 "UPI",
-                "INR 5,000.00",
+                format_template_amount(5000, config.payment_template_name),
             ]
             log = WhatsAppClient.send_template_message(
                 to_phone=target_phone,
@@ -124,6 +130,7 @@ class WhatsAppTestMessageView(APIView):
                 language_code=config.payment_template_language,
                 body_parameters=body_params,
                 message_type="TEST",
+                header_image_path=GENERAL_HEADER_IMAGE_PATH if config.payment_use_header_image else None,
             )
         else:
             return Response(
@@ -206,10 +213,16 @@ class WhatsAppSendPolicyView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         success = log.status in ("sent", "delivered", "read")
+        msg = (
+            f"Meta accepted the policy notification for {log.recipient_phone} "
+            f"(WAMID: {log.wamid or 'pending'}). Delivery is unconfirmed until webhook updates arrive."
+            if success
+            else f"Failed to send policy notification: {log.error_message}"
+        )
         return Response(
             {
                 "success": success,
-                "message": f"WhatsApp policy notification {'sent' if success else 'failed'}.",
+                "message": msg,
                 "log": WhatsAppMessageLogSerializer(log).data,
             },
             status=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
@@ -229,10 +242,16 @@ class WhatsAppSendPaymentView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         success = log.status in ("sent", "delivered", "read")
+        msg = (
+            f"Meta accepted the payment receipt for {log.recipient_phone} "
+            f"(WAMID: {log.wamid or 'pending'}). Delivery is unconfirmed until webhook updates arrive."
+            if success
+            else f"Failed to send payment receipt: {log.error_message}"
+        )
         return Response(
             {
                 "success": success,
-                "message": f"WhatsApp payment receipt {'sent' if success else 'failed'}.",
+                "message": msg,
                 "log": WhatsAppMessageLogSerializer(log).data,
             },
             status=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
@@ -251,10 +270,18 @@ class WhatsAppResendLogView(APIView):
 
         if original_log.template_name:
             body_params = original_log.parameters.get("body", [])
+            is_payment = original_log.message_type == "PAYMENT_RECEIPT" or original_log.template_name == config.payment_template_name
+            if is_payment:
+                language_code = config.payment_template_language or "en"
+            else:
+                language_code = config.policy_template_language or "en"
+            use_header_image = bool((original_log.parameters or {}).get("header_image")) or (
+                config.payment_use_header_image if is_payment else config.policy_use_header_image
+            )
             new_log = WhatsAppClient.send_template_message(
                 to_phone=original_log.recipient_phone,
                 template_name=original_log.template_name,
-                language_code="en",
+                language_code=language_code,
                 body_parameters=body_params,
                 context_data={
                     "customer": original_log.customer,
@@ -262,6 +289,7 @@ class WhatsAppResendLogView(APIView):
                     "payment": original_log.payment,
                 },
                 message_type=original_log.message_type,
+                header_image_path=GENERAL_HEADER_IMAGE_PATH if use_header_image else None,
             )
         else:
             text = original_log.parameters.get("text", "")
@@ -272,10 +300,16 @@ class WhatsAppResendLogView(APIView):
             )
 
         success = new_log.status in ("sent", "delivered", "read")
+        msg = (
+            f"Meta accepted the resent message for {new_log.recipient_phone} "
+            f"(WAMID: {new_log.wamid or 'pending'}). Delivery is unconfirmed until webhook updates arrive."
+            if success
+            else f"Resend failed: {new_log.error_message}"
+        )
         return Response(
             {
                 "success": success,
-                "message": f"Resend {'succeeded' if success else 'failed'}.",
+                "message": msg,
                 "log": WhatsAppMessageLogSerializer(new_log).data,
             },
             status=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
@@ -294,7 +328,7 @@ class WhatsAppWebhookView(APIView):
 
     def get(self, request):
         mode = request.GET.get("hub.mode")
-        verify_token = request.GET.get("hub.verify_token")
+        verify_token = (request.GET.get("hub.verify_token") or "").strip()
         challenge = request.GET.get("hub.challenge")
 
         config = WhatsAppConfig.get_config()
@@ -302,65 +336,122 @@ class WhatsAppWebhookView(APIView):
 
         if mode == "subscribe" and verify_token == configured_secret:
             logger.info("Meta WhatsApp Webhook successfully verified with challenge.")
-            return HttpResponse(challenge, content_type="text/plain", status=200)
+            return HttpResponse(challenge or "", content_type="text/plain", status=200)
 
         logger.warning(
-            f"Meta WhatsApp Webhook verification failed. Received mode={mode}, verify_token={verify_token}"
+            "Meta WhatsApp Webhook verification failed. Received mode=%s verify_token_present=%s",
+            mode,
+            bool(verify_token),
         )
         return HttpResponse("Verification token mismatch", status=403)
 
     def post(self, request):
-        app_secret = os.getenv("WHATSAPP_APP_SECRET", "")
+        app_secret = os.getenv("WHATSAPP_APP_SECRET", "").strip()
         if app_secret:
-            expected = "sha256=" + hmac.new(app_secret.encode(), request.body, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected, request.headers.get("X-Hub-Signature-256", "")):
+            expected = "sha256=" + hmac.new(app_secret.encode("utf-8"), request.body, hashlib.sha256).hexdigest()
+            signature = request.headers.get("X-Hub-Signature-256", "")
+            if not hmac.compare_digest(expected, signature):
+                logger.warning("Meta WhatsApp Webhook signature validation failed.")
                 return HttpResponse("Invalid webhook signature", status=403)
         try:
-            payload = json.loads(request.body.decode("utf-8"))
+            payload = json.loads(request.body.decode("utf-8")) if request.body else {}
         except Exception:
-            payload = request.data
+            if isinstance(getattr(request, "data", None), dict):
+                payload = request.data
+            else:
+                logger.warning("Meta WhatsApp Webhook received malformed JSON payload.")
+                return HttpResponse("Invalid webhook payload", status=400)
 
-        entries = payload.get("entry", [])
+        if not isinstance(payload, dict):
+            logger.warning("Meta WhatsApp Webhook received non-object JSON payload.")
+            return HttpResponse("Invalid webhook payload", status=400)
+
+        entries = payload.get("entry") or []
         for entry in entries:
-            changes = entry.get("changes", [])
+            changes = entry.get("changes") or []
             for change in changes:
-                value = change.get("value", {})
-                for incoming in value.get("messages", []):
-                    text = incoming.get("text", {}).get("body", "").strip().upper()
-                    if text in ("STOP", "UNSUBSCRIBE"):
-                        phone = normalize_phone_number(incoming.get("from", ""))
-                        if phone:
-                            opt_out, _ = RenewalReminderOptOut.all_objects.get_or_create(recipient_phone=phone)
-                            if opt_out.deleted_at:
-                                opt_out.restore()
-                statuses = value.get("statuses", [])
+                value = change.get("value") or {}
+                for incoming in value.get("messages") or []:
+                    msg_type = incoming.get("type")
+                    sender_phone = normalize_phone_number(incoming.get("from", ""))
+                    text = (incoming.get("text") or {}).get("body", "").strip().upper()
+                    logger.info(
+                        "Received incoming WhatsApp message type=%s from=%s wamid=%s",
+                        msg_type,
+                        sender_phone or incoming.get("from", ""),
+                        incoming.get("id", ""),
+                    )
+                    if text in ("STOP", "UNSUBSCRIBE") and sender_phone:
+                        opt_out, _ = RenewalReminderOptOut.all_objects.get_or_create(recipient_phone=sender_phone)
+                        if opt_out.deleted_at:
+                            opt_out.restore()
 
+                statuses = value.get("statuses") or []
                 for item in statuses:
                     wamid = item.get("id")
                     meta_status = item.get("status")  # sent, delivered, read, failed
+                    recipient_id = item.get("recipient_id", "")
 
                     if not wamid or not meta_status:
+                        logger.warning("Webhook status item missing id or status: %s", item)
                         continue
 
                     with transaction.atomic():
-                        log = WhatsAppMessageLog.objects.select_for_update().filter(wamid=wamid).first()
+                        log = WhatsAppMessageLog.all_objects.select_for_update().filter(wamid=wamid).first()
                         if not log:
+                            logger.warning(
+                                "Webhook status '%s' received for unmatched WAMID %s (recipient=%s)",
+                                meta_status,
+                                wamid,
+                                recipient_id,
+                            )
                             continue
-                        event = {"status": meta_status, "timestamp": item.get("timestamp"), "errors": item.get("errors", [])}
-                        if event not in log.delivery_events:
-                            log.delivery_events = [*log.delivery_events, event]
+
+                        errors = item.get("errors") or []
+                        event = {
+                            "status": meta_status,
+                            "timestamp": item.get("timestamp"),
+                            "errors": errors,
+                        }
+                        existing_events = list(log.delivery_events or [])
+                        if event not in existing_events:
+                            log.delivery_events = [*existing_events, event]
+
                         ranks = {"queued": 0, "sent": 1, "failed": 2, "delivered": 3, "read": 4}
                         if meta_status in ("sent", "delivered", "read", "failed"):
                             if ranks.get(meta_status, 0) > ranks.get(log.status, 0):
                                 log.status = meta_status
 
                         if meta_status == "failed":
-                            errors = item.get("errors", [])
-                            err_str = "; ".join([e.get("title", "") or e.get("message", "") for e in errors])
+                            err_parts = []
+                            for err in errors:
+                                code = err.get("code")
+                                title = err.get("title") or err.get("message") or "Unknown error"
+                                details = (err.get("error_data") or {}).get("details") or ""
+                                part = f"[{code}] {title}" if code else title
+                                if details and details not in part:
+                                    part = f"{part} ({details})"
+                                err_parts.append(part)
+                            err_str = "; ".join(err_parts) or "Meta reported delivery failure without error details."
                             log.error_message = f"Delivery failed: {err_str}"
+                            logger.error(
+                                "WhatsApp delivery failed via webhook: log_id=%s wamid=%s recipient=%s error=%s",
+                                log.pk,
+                                wamid,
+                                log.recipient_phone,
+                                err_str,
+                            )
+                        elif meta_status in ("delivered", "read") and log.status == meta_status:
+                            log.error_message = ""
 
                         log.save()
-                        logger.info(f"Updated WhatsApp log wamid {wamid} status to {meta_status}")
+                        logger.info(
+                            "Processed WhatsApp webhook: log_id=%s wamid=%s webhook_status=%s stored_status=%s",
+                            log.pk,
+                            wamid,
+                            meta_status,
+                            log.status,
+                        )
 
         return HttpResponse("EVENT_RECEIVED", status=200)
 

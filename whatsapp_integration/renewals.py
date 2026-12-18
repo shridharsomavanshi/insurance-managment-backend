@@ -1,13 +1,29 @@
 """Durable, fail-closed renewal outbox; only the management worker calls Meta."""
 from datetime import timedelta
+from pathlib import Path
+import re
 import requests
 from django.db import models, transaction
 from django.utils import timezone
 from insurance.models import InsuranceRecord
-from .models import RenewalReminderJob, RenewalReminderOptOut, WhatsAppConfig, WhatsAppMessageLog
-from .services import WhatsAppClient, normalize_phone_number
+from .models import (
+    RenewalReminderJob,
+    RenewalReminderOptOut,
+    WhatsAppConfig,
+    WhatsAppMessageLog,
+    default_renewal_template_names,
+)
+from .services import WhatsAppClient, normalize_phone_number, upload_whatsapp_image
 
 STAGES = (30, 15, 7, 2, 0)
+RENEWAL_HEADER_DIR = Path(__file__).resolve().parent / "assets" / "renewal_headers"
+STAGE_HEADER_IMAGES = {
+    30: "Shree-Enterprises_01_30-days.png",
+    15: "Shree-Enterprises_02_15-days.png",
+    7: "Shree-Enterprises_03_7-days.png",
+    2: "Shree-Enterprises_04_2-days.png",
+    0: "Shree-Enterprises_05_0-days.png",
+}
 
 
 def readiness_issues(config):
@@ -32,8 +48,10 @@ def readiness_issues(config):
     return issues
 
 
-def template_name(stage):
-    return f"policy_renewal_reminder_{stage}d"
+def template_name(stage, config=None):
+    if config is not None:
+        return config.get_renewal_template_name(stage)
+    return default_renewal_template_names().get(str(stage), f"policy_renewal_reminder_{stage}d")
 
 
 def current_stage(days):
@@ -101,25 +119,90 @@ def enqueue_due():
     return count
 
 
-def make_payload(config, job, record, phone):
-    params = ([record.customer.name or "Customer", record.vehicle.vehicle_number,
-               record.policy_number, record.policy_expiry_date.isoformat(), record.insurance_company.name]
-              if record else ["Test Customer", "MH12AB1234", "POL-TEST-001",
-                              job.expiry_date.isoformat(), "Test General Insurance"])
-    return {"messaging_product": "whatsapp", "recipient_type": "individual", "to": phone,
-            "type": "template", "template": {"name": template_name(job.stage),
-            "language": {"code": config.renewal_language}, "components": [
-                {"type": "body", "parameters": [{"type": "text", "text": str(p)} for p in params]},
-                *[{"type": "button", "sub_type": "quick_reply", "index": str(i),
-                   "parameters": [{"type": "payload", "payload": f"renewal:{job.pk}:{action}"}]}
-                  for i, action in enumerate(("renew", "quote", "contact"))]]}}
+def _template_spec(template_meta):
+    components = template_meta.get("components")
+    if not components:
+        return {"has_image_header": False, "body_count": 5, "quick_reply_count": 3}
+    has_image_header = any(c.get("type") == "HEADER" and c.get("format") == "IMAGE" for c in components)
+    body_comp = next((c for c in components if c.get("type") == "BODY"), None)
+    placeholders = re.findall(r"\{\{(\d+)\}\}", (body_comp or {}).get("text") or "")
+    body_count = max((int(n) for n in placeholders), default=0)
+    buttons_comp = next((c for c in components if c.get("type") == "BUTTONS"), None)
+    quick_reply_count = sum(1 for b in (buttons_comp or {}).get("buttons", []) if b.get("type") == "QUICK_REPLY")
+    return {
+        "has_image_header": has_image_header,
+        "body_count": body_count,
+        "quick_reply_count": quick_reply_count,
+    }
 
 
-def skip(job, reason):
+def upload_stage_header_media(config, stage):
+    filename = STAGE_HEADER_IMAGES.get(stage)
+    if not filename:
+        raise ValueError(f"No renewal header image configured for stage {stage}.")
+    return upload_whatsapp_image(
+        config,
+        RENEWAL_HEADER_DIR / filename,
+        cache_key_suffix=str(stage),
+        post_fn=requests.post,
+    )
+
+
+def make_payload(config, job, record, phone, template_spec=None, header_media_id=None):
+    spec = template_spec or {"has_image_header": False, "body_count": 5, "quick_reply_count": 3}
+    customer_name = (record.customer.name or "Customer") if record else "Test Customer"
+    vehicle_num = record.vehicle.vehicle_number if record else "MH12AB1234"
+    policy_num = record.policy_number if record else "POL-TEST-001"
+    expiry_date = record.policy_expiry_date.isoformat() if record else job.expiry_date.isoformat()
+    company_name = record.insurance_company.name if record else "Test General Insurance"
+
+    if spec["body_count"] == 4:
+        params = [customer_name, vehicle_num, company_name, expiry_date]
+    elif spec["body_count"] == 0:
+        params = []
+    else:
+        params = [customer_name, vehicle_num, policy_num, expiry_date, company_name]
+
+    components = []
+    if spec["has_image_header"]:
+        if not header_media_id:
+            raise ValueError("Header image media ID is required for IMAGE template.")
+        components.append({
+            "type": "header",
+            "parameters": [{"type": "image", "image": {"id": header_media_id}}],
+        })
+    if params:
+        components.append({"type": "body", "parameters": [{"type": "text", "text": str(p)} for p in params]})
+    if spec["quick_reply_count"] > 0:
+        actions = ("renew", "quote", "contact")[:spec["quick_reply_count"]]
+        components.extend(
+            {
+                "type": "button",
+                "sub_type": "quick_reply",
+                "index": str(i),
+                "parameters": [{"type": "payload", "payload": f"renewal:{job.pk}:{action}"}],
+            }
+            for i, action in enumerate(actions)
+        )
+
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": phone,
+        "type": "template",
+        "template": {
+            "name": template_name(job.stage, config),
+            "language": {"code": config.renewal_language},
+            "components": components,
+        },
+    }
+
+
+def skip(job, reason, config=None):
     job.status, job.reason = "skipped", reason
     job.log = WhatsAppMessageLog.objects.create(
         insurance_record=job.record, recipient_phone=job.recipient_phone,
-        message_type="RENEWAL_REMINDER", template_name=template_name(job.stage),
+        message_type="RENEWAL_REMINDER", template_name=template_name(job.stage, config),
         status="skipped", error_message=reason, is_test=job.is_test)
     job.save()
 
@@ -142,12 +225,12 @@ def claim_one():
         jobs = RenewalReminderJob.objects.filter(status="queued").select_for_update().order_by("expiry_date", "stage", "id")
         for job in jobs:
             if job.is_test and timezone.localtime(job.created_at).date() != today:
-                skip(job, "Test reminder expired; queue a new test.")
+                skip(job, "Test reminder expired; queue a new test.", config=config)
                 continue
             if not job.is_test and job.source == "automatic" and not config.renewal_enabled:
                 continue
             if not job.is_test and job.stage not in config.renewal_stages:
-                skip(job, "Reminder stage disabled.")
+                skip(job, "Reminder stage disabled.", config=config)
                 continue
             record = (InsuranceRecord.all_objects.select_related("customer", "vehicle", "insurance_company")
                       .filter(pk=job.record_id).first())
@@ -157,7 +240,7 @@ def claim_one():
                                    current_stage((job.expiry_date - today).days) != job.stage):
                     reason = "Reminder stage or expiry date is stale."
                 if reason:
-                    skip(job, reason)
+                    skip(job, reason, config=config)
                     continue
             original_phone = normalize_phone_number(
                 (record.customer.phone or record.alternative_mobile_number) if record else config.test_phone_number,
@@ -165,21 +248,22 @@ def claim_one():
             phone = normalize_phone_number(config.test_phone_number, config.default_country_code) if (job.is_test or config.test_mode) else original_phone
             job.recipient_phone = phone
             if not job.is_test and RenewalReminderOptOut.objects.filter(recipient_phone=original_phone).exists():
-                skip(job, "Customer opted out of renewal reminders.")
+                skip(job, "Customer opted out of renewal reminders.", config=config)
                 continue
             if not phone or not 8 <= len(phone) <= 15:
-                skip(job, "Valid recipient/admin test phone is required; no customer fallback.")
+                skip(job, "Valid recipient/admin test phone is required; no customer fallback.", config=config)
                 continue
             if attempts.filter(recipient_phone=phone).exists():
                 continue  # one dispatch attempt per destination per local day
             if not config.access_token or not config.phone_number_id or not config.waba_id:
-                skip(job, "Meta token, Phone Number ID and WABA ID are required.")
+                skip(job, "Meta token, Phone Number ID and WABA ID are required.", config=config)
                 continue
             payload = make_payload(config, job, record, phone)
+            body_comp = next((c for c in payload["template"]["components"] if c.get("type") == "body"), {})
             job.log = WhatsAppMessageLog.objects.create(
                 insurance_record=record, customer=record.customer if record else None,
-                recipient_phone=phone, message_type="RENEWAL_REMINDER", template_name=template_name(job.stage),
-                parameters={"body": [p["text"] for p in payload["template"]["components"][0]["parameters"]],
+                recipient_phone=phone, message_type="RENEWAL_REMINDER", template_name=template_name(job.stage, config),
+                parameters={"body": [p["text"] for p in body_comp.get("parameters", [])],
                             "stage": job.stage, "original_recipient": original_phone},
                 request_payload=payload, is_test=job.is_test or config.test_mode)
             job.status, job.attempted_at = "attempting", now
@@ -196,7 +280,8 @@ def dispatch_one():
         return False
     job = RenewalReminderJob.objects.select_related("log").get(pk=job_id)
     config = WhatsAppConfig.get_config()
-    approved_config = (config.renewal_language, config.waba_id, config.phone_number_id, config.access_token, config.api_version)
+    resolved_template = template_name(job.stage, config)
+    approved_config = (config.renewal_language, resolved_template, config.waba_id, config.phone_number_id, config.access_token, config.api_version)
     log = job.log
     try:
         headers = {"Authorization": f"Bearer {config.access_token.strip()}"}
@@ -204,21 +289,27 @@ def dispatch_one():
         endpoint = WhatsAppClient.get_api_endpoint(config)
         version = endpoint.split("/")[3]
         response = requests.get(f"https://graph.facebook.com/{version}/{config.waba_id}/message_templates",
-                                params={"name": template_name(job.stage), "fields": "name,status,language"},
+                                params={"name": resolved_template, "fields": "name,status,language,components"},
                                 headers=headers, timeout=12)
         response.raise_for_status()
-        approved = any(t.get("name") == template_name(job.stage) and t.get("status") == "APPROVED" and
-                       t.get("language") == config.renewal_language for t in response.json().get("data", []))
-        if not approved:
+        matched_template = next(
+            (t for t in response.json().get("data", [])
+             if t.get("name") == resolved_template and t.get("status") == "APPROVED" and
+             t.get("language") == config.renewal_language),
+            None,
+        )
+        if not matched_template:
             raise ValueError("Meta template is not approved for the configured language.")
+        spec = _template_spec(matched_template)
+        header_media_id = upload_stage_header_media(config, job.stage) if spec["has_image_header"] else None
         with transaction.atomic():
             models.QuerySet(model=WhatsAppConfig).filter(pk=config.pk).update(updated_at=timezone.now())
             config = WhatsAppConfig.objects.select_for_update().get(pk=config.pk)
             record = (InsuranceRecord.all_objects.select_for_update().select_related("customer", "vehicle", "insurance_company")
                       .filter(pk=job.record_id).first())
             reason = ""
-            if approved_config != (config.renewal_language, config.waba_id, config.phone_number_id, config.access_token, config.api_version):
-                reason = "Meta credentials or template language changed during approval check."
+            if approved_config != (config.renewal_language, template_name(job.stage, config), config.waba_id, config.phone_number_id, config.access_token, config.api_version):
+                reason = "Meta credentials, template name or template language changed during approval check."
             elif not config.is_enabled or not business_time(config, timezone.now()):
                 reason = "Sending disabled or business window has closed."
             elif not job.is_test:
@@ -241,8 +332,13 @@ def dispatch_one():
                 job.status, job.reason = "skipped", reason
             else:
                 # Rebuild parameters from current policy immediately before the request.
-                log.request_payload = make_payload(config, job, record, log.recipient_phone)
-                log.parameters["body"] = [p["text"] for p in log.request_payload["template"]["components"][0]["parameters"]]
+                log.request_payload = make_payload(
+                    config, job, record, log.recipient_phone,
+                    template_spec=spec, header_media_id=header_media_id,
+                )
+                log.template_name = log.request_payload["template"]["name"]
+                body_comp = next((c for c in log.request_payload["template"]["components"] if c.get("type") == "body"), {})
+                log.parameters["body"] = [p["text"] for p in body_comp.get("parameters", [])]
                 response = requests.post(WhatsAppClient.get_api_endpoint(config), json=log.request_payload,
                                          headers={"Authorization": f"Bearer {config.access_token.strip()}"}, timeout=12)
                 try:

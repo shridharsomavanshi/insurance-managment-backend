@@ -1,4 +1,5 @@
 from decimal import Decimal
+import logging
 from django.db.models import (
     Case,
     CharField,
@@ -26,6 +27,8 @@ from .serializers import (
     LedgerSummarySerializer,
     PaymentSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PaymentViewSet(viewsets.ModelViewSet):
@@ -125,7 +128,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 if payment_instance:
                     WhatsAppClient.send_payment_received_notification(payment_instance, async_send=True)
         except Exception:
-            pass
+            logger.exception("Failed to queue auto WhatsApp payment receipt for payment_id=%s", getattr(payment_instance, "pk", None))
 
         return Response(
             {
