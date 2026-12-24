@@ -61,9 +61,29 @@ class Payment(SoftDeleteModel):
                     "amount": f"Payment amount (₹{amt:.2f}) plus discount (₹{disc:.2f}) exceeds the remaining balance (₹{remaining:.2f})."
                 })
 
+    def _invalidate_parent_payment_cache(self, cached_record=None):
+        if cached_record is None:
+            cached_record = self._state.fields_cache.get("insurance_record")
+        if cached_record is not None and hasattr(cached_record, "invalidate_payment_cache"):
+            cached_record.invalidate_payment_cache()
+
     def save(self, *args, **kwargs):
         self.clean()
+        cached_record = self._state.fields_cache.get("insurance_record")
         super().save(*args, **kwargs)
+        self._invalidate_parent_payment_cache(cached_record)
+
+    def delete(self, using=None, keep_parents=False):
+        cached_record = self._state.fields_cache.get("insurance_record")
+        result = super().delete(using=using, keep_parents=keep_parents)
+        self._invalidate_parent_payment_cache(cached_record)
+        return result
+
+    def restore(self, using=None):
+        cached_record = self._state.fields_cache.get("insurance_record")
+        result = super().restore(using=using)
+        self._invalidate_parent_payment_cache(cached_record)
+        return result
 
     def __str__(self):
         return f"Payment #{self.id} - {self.amount} ({self.payment_method}) for Record #{self.insurance_record_id}"

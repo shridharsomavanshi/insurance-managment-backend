@@ -97,9 +97,8 @@ class InsuranceRecordListSerializer(SoftDeleteModelSerializer):
     is_expired = serializers.BooleanField(read_only=True)
     days_left = serializers.IntegerField(read_only=True)
     status = serializers.CharField(read_only=True)
-    documents_count = serializers.IntegerField(source="documents.count", read_only=True)
+    documents_count = serializers.SerializerMethodField()
     payments = PaymentSerializer(many=True, read_only=True)
-    transactions = PaymentSerializer(source="payments", many=True, read_only=True)
     total_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     outstanding = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     discount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
@@ -112,9 +111,21 @@ class InsuranceRecordListSerializer(SoftDeleteModelSerializer):
     previous_policy_id = serializers.IntegerField(read_only=True)
     renewed_policy_id = serializers.SerializerMethodField()
 
+    def get_documents_count(self, obj):
+        return len(obj.documents.all())
+
     def get_renewed_policy_id(self, obj):
         successor = obj.successor
         return successor.id if successor else None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        rebuilt = {}
+        for key, value in data.items():
+            rebuilt[key] = value
+            if key == "payments":
+                rebuilt["transactions"] = list(value)
+        return rebuilt
 
     class Meta:
         model = InsuranceRecord
@@ -142,7 +153,6 @@ class InsuranceRecordListSerializer(SoftDeleteModelSerializer):
             "renewed_policy_id",
             "documents_count",
             "payments",
-            "transactions",
             "total_paid",
             "outstanding",
             "payment_status",

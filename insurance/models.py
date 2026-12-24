@@ -1,5 +1,6 @@
 from config.soft_delete import SoftDeleteModel
 from decimal import Decimal
+from functools import cached_property
 import os
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -245,11 +246,23 @@ class InsuranceRecord(SoftDeleteModel):
         disc = self.discount if self.discount is not None else Decimal("0.00")
         return max(Decimal("0.00"), total_prem - disc).quantize(Decimal("0.01"))
 
-    @property
+    def invalidate_payment_cache(self):
+        self.__dict__.pop("total_paid", None)
+        prefetched = getattr(self, "_prefetched_objects_cache", None)
+        if prefetched and "payments" in prefetched:
+            del prefetched["payments"]
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if fields is None or "total_paid" in fields or "payments" in fields:
+            self.__dict__.pop("total_paid", None)
+
+    @cached_property
     def total_paid(self) -> Decimal:
-        total = self.payments.aggregate(total=models.Sum("amount"))["total"]
-        if total is None:
-            return Decimal("0.00")
+        total = sum(
+            (payment.amount for payment in self.payments.all() if payment.amount is not None),
+            Decimal("0.00"),
+        )
         return Decimal(str(total)).quantize(Decimal("0.01"))
 
     @property
