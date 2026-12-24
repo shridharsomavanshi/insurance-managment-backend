@@ -178,6 +178,7 @@ class InsuranceRecordDetailSerializer(SoftDeleteModelSerializer):
     total_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     outstanding = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     discount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    payment_discount_total = serializers.SerializerMethodField()
     net_premium = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     payment_status = serializers.CharField(read_only=True)
     paid_amount = serializers.DecimalField(source="total_paid", max_digits=12, decimal_places=2, read_only=True)
@@ -186,6 +187,13 @@ class InsuranceRecordDetailSerializer(SoftDeleteModelSerializer):
     needs_renewal = serializers.BooleanField(read_only=True)
     previous_policy_id = serializers.IntegerField(read_only=True)
     renewed_policy_id = serializers.SerializerMethodField()
+
+    def get_payment_discount_total(self, obj):
+        total = sum(
+            (p.discount or Decimal("0.00") for p in obj.payments.all()),
+            Decimal("0.00"),
+        )
+        return f"{Decimal(str(total)).quantize(Decimal('0.01')):.2f}"
 
     def get_renewed_policy_id(self, obj):
         successor = obj.successor
@@ -201,6 +209,7 @@ class InsuranceRecordDetailSerializer(SoftDeleteModelSerializer):
             "policy_expiry_date",
             "total_premium",
             "discount",
+            "payment_discount_total",
             "net_premium",
             "alternative_mobile_number",
             "remarks",
@@ -364,6 +373,49 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
                     "To reduce or remove this discount, edit the payment transaction in Payment History."
                 )
             })
+        if (
+            payment_discount_total > Decimal("0.00")
+            and discount != payment_discount_total
+            and discount != (instance.discount or Decimal("0.00"))
+        ):
+            raise serializers.ValidationError({
+                "discount": (
+                    f"This policy's discount (₹{payment_discount_total:.2f}) is tracked on payment transactions. "
+                    "To change or add a discount, edit the transaction in Payment History so policy and payment records stay consistent."
+                )
+            })
+
+    def _validate_balance_against_paid(self, instance, effective_premium, discount):
+        from payments.models import Payment
+
+        old_premium = instance.total_premium or Decimal("0.00")
+        old_discount = instance.discount or Decimal("0.00")
+        if effective_premium == old_premium and discount == old_discount:
+            return
+
+        current_paid = (
+            Payment.objects.filter(
+                insurance_record_id=instance.pk,
+                deleted_at__isnull=True,
+            ).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
+        new_net = max(Decimal("0.00"), effective_premium - discount)
+        old_net = max(Decimal("0.00"), old_premium - old_discount)
+        if current_paid > new_net and new_net < old_net:
+            if discount > old_discount:
+                raise serializers.ValidationError({
+                    "discount": (
+                        f"Discount (₹{discount:.2f}) cannot be increased because ₹{current_paid:.2f} "
+                        f"has already been paid, which exceeds the resulting net payable premium (₹{new_net:.2f})."
+                    )
+                })
+            raise serializers.ValidationError({
+                "total_premium": (
+                    f"Total premium (₹{effective_premium:.2f}) minus discount (₹{discount:.2f}) "
+                    f"gives net payable ₹{new_net:.2f}, which is less than the amount already paid (₹{current_paid:.2f})."
+                )
+            })
 
     def validate(self, attrs):
         # Fallback support for insurance_company / insurance_company_id
@@ -414,6 +466,9 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
 
         if self.instance and "discount" in attrs and attrs["discount"] is not None:
             self._validate_discount_against_payments(self.instance, discount)
+
+        if self.instance and ("discount" in attrs or "total_premium" in attrs):
+            self._validate_balance_against_paid(self.instance, effective_premium, discount)
 
         # Ensure initial / paid amount (if provided) does not exceed net payable
         raw_init_pay = (
@@ -940,18 +995,18 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
         if init_amount is not None:
             try:
                 dec_amount = Decimal(str(init_amount))
-                if dec_amount > Decimal("0.00"):
-                    from payments.models import Payment
-                    Payment.objects.create(
-                        insurance_record=record,
-                        amount=dec_amount,
-                        discount=record.discount or Decimal("0.00"),
-                        payment_method=str(pay_method).strip() or "Cash",
-                        payment_date=pay_date or record.policy_start_date or record.entry_date or timezone.localdate(),
-                        notes=str(pay_notes).strip(),
-                    )
             except Exception:
-                pass
+                dec_amount = Decimal("0.00")
+            if dec_amount > Decimal("0.00"):
+                from payments.models import Payment
+                Payment.objects.create(
+                    insurance_record=record,
+                    amount=dec_amount,
+                    discount=record.discount or Decimal("0.00"),
+                    payment_method=str(pay_method).strip() or "Cash",
+                    payment_date=pay_date or record.policy_start_date or record.entry_date or timezone.localdate(),
+                    notes=str(pay_notes).strip(),
+                )
 
         # Optional: Handle file uploads included in the multipart request
         request = self.context.get("request")

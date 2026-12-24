@@ -864,25 +864,11 @@ class InsuranceRecordViewSet(viewsets.ModelViewSet):
 
         serializer = PaymentSerializer(data=data, context={"request": request})
         serializer.is_valid(raise_exception=True)
-        pay_amount = serializer.validated_data.get("amount", Decimal("0.00"))
 
-        total_prem = record.total_premium or Decimal("0.00")
-        current_paid = record.total_paid
-        current_discount = record.discount or Decimal("0.00")
-        remaining_balance = max(Decimal("0.00"), total_prem - current_discount - current_paid)
-
-        if (pay_amount + discount_amount) > remaining_balance:
-            raise ValidationError({
-                "amount": f"Total payment (₹{pay_amount:.2f}) plus discount (₹{discount_amount:.2f}) cannot exceed remaining balance (₹{remaining_balance:.2f})."
-            })
-
-        payment_instance = serializer.save(insurance_record=record, discount=discount_amount)
-
-        if discount_amount > Decimal("0.00"):
-            record.discount = current_discount + discount_amount
-            record.save(update_fields=["discount", "updated_at"])
-
-        record.refresh_from_db()
+        from payments.services import create_payment_atomically
+        payment_instance, record = create_payment_atomically(
+            record.pk, serializer, discount_amount
+        )
 
         # Auto WhatsApp Payment Receipt Trigger
         try:

@@ -114,6 +114,35 @@ class InsuranceRecord(SoftDeleteModel):
                     "discount": f"Discount (₹{self.discount}) cannot exceed total premium (₹{total_prem})."
                 })
 
+        # On existing records, prevent discount/premium changes from creating or worsening an overpayment
+        if self.pk:
+            previous = InsuranceRecord.all_objects.filter(pk=self.pk).values(
+                "total_premium", "discount"
+            ).first()
+            if previous is not None:
+                new_prem = self.total_premium or Decimal("0.00")
+                new_disc = self.discount or Decimal("0.00")
+                old_prem = previous["total_premium"] or Decimal("0.00")
+                old_disc = previous["discount"] or Decimal("0.00")
+                if new_prem != old_prem or new_disc != old_disc:
+                    from payments.models import Payment
+                    current_paid = (
+                        Payment.objects.filter(
+                            insurance_record_id=self.pk,
+                            deleted_at__isnull=True,
+                        ).aggregate(total=models.Sum("amount"))["total"]
+                        or Decimal("0.00")
+                    )
+                    new_net = max(Decimal("0.00"), new_prem - new_disc)
+                    old_net = max(Decimal("0.00"), old_prem - old_disc)
+                    if current_paid > new_net and new_net < old_net:
+                        raise ValidationError({
+                            "discount": (
+                                f"Net payable premium (₹{new_net:.2f}) cannot be lower than the amount "
+                                f"already paid (₹{current_paid:.2f})."
+                            )
+                        })
+
         # Validate that only one active policy can exist per vehicle
         if self.is_active and self.vehicle_id:
             active_qs = InsuranceRecord.objects.filter(

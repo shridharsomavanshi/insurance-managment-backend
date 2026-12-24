@@ -55,8 +55,16 @@ class Payment(SoftDeleteModel):
             other_payments = record.payments.exclude(pk=self.pk) if self.pk else record.payments.all()
             other_paid = other_payments.aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
             other_discount = other_payments.aggregate(total=models.Sum("discount"))["total"] or Decimal("0.00")
-            if (other_paid + amt + other_discount + disc) > total_prem:
-                remaining = max(Decimal("0.00"), total_prem - other_paid - other_discount)
+            policy_only_discount = Decimal("0.00")
+            if self.pk:
+                old_discount = (
+                    type(self).all_objects.filter(pk=self.pk).values_list("discount", flat=True).first()
+                    or Decimal("0.00")
+                )
+                record_discount = Decimal(str(record.discount)) if record.discount is not None else Decimal("0.00")
+                policy_only_discount = max(Decimal("0.00"), record_discount - (other_discount + old_discount))
+            remaining = max(Decimal("0.00"), total_prem - other_paid - other_discount - policy_only_discount)
+            if (amt + disc) > remaining:
                 raise ValidationError({
                     "amount": f"Payment amount (₹{amt:.2f}) plus discount (₹{disc:.2f}) exceeds the remaining balance (₹{remaining:.2f})."
                 })

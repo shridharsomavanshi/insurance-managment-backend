@@ -28,6 +28,7 @@ from .serializers import (
     LedgerSummarySerializer,
     PaymentSerializer,
 )
+from .services import create_payment_atomically, get_record_payment_totals
 
 logger = logging.getLogger(__name__)
 
@@ -99,25 +100,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
-        pay_amount = serializer.validated_data.get("amount", Decimal("0.00"))
 
-        total_prem = record.total_premium or Decimal("0.00")
-        current_paid = record.total_paid
-        current_discount = record.discount or Decimal("0.00")
-        remaining_balance = max(Decimal("0.00"), total_prem - current_discount - current_paid)
-
-        if (pay_amount + discount_amount) > remaining_balance:
-            raise ValidationError({
-                "amount": f"Total payment (₹{pay_amount:.2f}) plus discount (₹{discount_amount:.2f}) cannot exceed remaining balance (₹{remaining_balance:.2f})."
-            })
-
-        payment_instance = serializer.save(insurance_record=record, discount=discount_amount)
-
-        if discount_amount > Decimal("0.00"):
-            record.discount = current_discount + discount_amount
-            record.save(update_fields=["discount", "updated_at"])
-
-        record.refresh_from_db()
+        payment_instance, record = create_payment_atomically(
+            record.pk, serializer, discount_amount
+        )
 
         # Auto WhatsApp Payment Receipt Trigger
         try:
@@ -165,20 +151,18 @@ class PaymentViewSet(viewsets.ModelViewSet):
         new_discount = serializer.validated_data.get("discount", old_discount)
 
         total_prem = record.total_premium or Decimal("0.00")
-        other_totals = (
-            Payment.objects.filter(
-                insurance_record_id=record.pk,
-                deleted_at__isnull=True,
-            )
-            .exclude(pk=payment.pk)
-            .aggregate(
-                paid=Coalesce(Sum("amount"), Decimal("0.00")),
-                discount=Coalesce(Sum("discount"), Decimal("0.00")),
-            )
+        other_paid, other_discount = get_record_payment_totals(
+            record.pk, exclude_payment_id=payment.pk
         )
-        other_paid = other_totals["paid"]
-        other_discount = other_totals["discount"]
-        remaining = max(Decimal("0.00"), total_prem - other_paid - other_discount)
+        # Account for any discount stored directly on the policy (not linked to payment rows)
+        policy_only_discount = max(
+            Decimal("0.00"),
+            (record.discount or Decimal("0.00")) - (other_discount + old_discount),
+        )
+        remaining = max(
+            Decimal("0.00"),
+            total_prem - other_paid - other_discount - policy_only_discount,
+        )
 
         if (new_amount + new_discount) > remaining:
             raise ValidationError({

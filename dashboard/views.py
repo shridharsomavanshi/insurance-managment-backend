@@ -11,6 +11,7 @@ from django.db.models import (
     Subquery,
     IntegerField,
     Sum,
+    Value,
     When,
 )
 from django.db.models.functions import Coalesce
@@ -22,6 +23,42 @@ from rest_framework.views import APIView
 
 from insurance.models import InsuranceCompany, InsuranceRecord
 from payments.models import Payment
+
+
+MONEY_FIELD = DecimalField(max_digits=14, decimal_places=2)
+
+
+def _annotate_policy_balances(queryset):
+    """
+    Annotate each InsuranceRecord with live paid total, net premium, and clamped
+    per-policy outstanding (never letting overpayments cancel out positive balances).
+    Uses a correlated subquery so one policy row never duplicates when joined to payments.
+    """
+    paid_subquery = (
+        Payment.objects.filter(insurance_record_id=OuterRef("pk"))
+        .order_by()
+        .values("insurance_record_id")
+        .annotate(total=Sum("amount"))
+        .values("total")
+    )
+    return queryset.annotate(
+        paid_sum=Coalesce(
+            Subquery(paid_subquery, output_field=MONEY_FIELD),
+            Value(Decimal("0.00")),
+            output_field=MONEY_FIELD,
+        ),
+        net_prem_annot=Case(
+            When(total_premium__gt=F("discount"), then=F("total_premium") - F("discount")),
+            default=Value(Decimal("0.00")),
+            output_field=MONEY_FIELD,
+        ),
+    ).annotate(
+        policy_outstanding=Case(
+            When(paid_sum__lt=F("net_prem_annot"), then=F("net_prem_annot") - F("paid_sum")),
+            default=Value(Decimal("0.00")),
+            output_field=MONEY_FIELD,
+        )
+    )
 
 
 def calculate_business_summary(
@@ -136,40 +173,51 @@ def calculate_business_summary(
     range_start = month_slots[0]["start"]
     range_end = month_slots[-1]["end"]
 
-    # Aggregate records in range by policy start date with their paid sum
-    # All payments for a policy map back to the month of the policy's policy_start_date
-    records_in_range = (
-        InsuranceRecord.objects.filter(policy_start_date__gte=range_start, policy_start_date__lte=range_end)
-        .annotate(
-            paid_total=Coalesce(Sum("payments__amount", filter=Q(payments__deleted_at__isnull=True)), Decimal("0.00"), output_field=DecimalField())
+    # Collected payments are bucketed by actual payment_date (excluding soft-deleted policies)
+    payments_in_range = (
+        Payment.objects.filter(
+            payment_date__gte=range_start,
+            payment_date__lte=range_end,
+            insurance_record__deleted_at__isnull=True,
         )
-        .values("policy_start_date", "total_premium", "discount", "paid_total")
+        .values("payment_date", "amount")
     )
 
-    records_by_month_key = {}
-    for r in records_in_range:
-        s_date = r["policy_start_date"]
-        key = f"{s_date.year}-{s_date.month:02d}"
-        if key not in records_by_month_key:
-            records_by_month_key[key] = {
-                "premium": Decimal("0.00"),
+    data_by_month_key = {}
+
+    def _ensure_month(key):
+        if key not in data_by_month_key:
+            data_by_month_key[key] = {
                 "discount": Decimal("0.00"),
                 "collected": Decimal("0.00"),
                 "outstanding": Decimal("0.00"),
             }
-        prem = r["total_premium"] or Decimal("0.00")
-        disc = r.get("discount") or Decimal("0.00")
-        paid = r["paid_total"] or Decimal("0.00")
-        out = max(Decimal("0.00"), prem - disc - paid)
-        records_by_month_key[key]["premium"] += prem
-        records_by_month_key[key]["discount"] += disc
-        records_by_month_key[key]["collected"] += paid
-        records_by_month_key[key]["outstanding"] += out
+        return data_by_month_key[key]
+
+    for p in payments_in_range:
+        p_date = p["payment_date"]
+        key = f"{p_date.year}-{p_date.month:02d}"
+        _ensure_month(key)["collected"] += p["amount"] or Decimal("0.00")
+
+    # Discount and per-policy clamped outstanding are bucketed by policy entry_date
+    records_in_range = (
+        _annotate_policy_balances(
+            InsuranceRecord.objects.filter(entry_date__gte=range_start, entry_date__lte=range_end)
+        )
+        .values("entry_date", "discount", "policy_outstanding")
+    )
+
+    for r in records_in_range:
+        e_date = r["entry_date"]
+        key = f"{e_date.year}-{e_date.month:02d}"
+        bucket = _ensure_month(key)
+        bucket["discount"] += r["discount"] or Decimal("0.00")
+        bucket["outstanding"] += r["policy_outstanding"] or Decimal("0.00")
 
     business_summary = []
     for slot in month_slots:
         k = slot["month_key"]
-        month_data = records_by_month_key.get(k, {})
+        month_data = data_by_month_key.get(k, {})
         collected = float(month_data.get("collected", Decimal("0.00")))
         disc_val = float(month_data.get("discount", Decimal("0.00")))
         outstanding = float(month_data.get("outstanding", Decimal("0.00")))
@@ -196,7 +244,6 @@ class DashboardSummaryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        InsuranceRecord.activate_due_scheduled()
         today = timezone.localdate()
         try:
             months_count = int(request.query_params.get("months", 6))
@@ -240,53 +287,48 @@ class DashboardSummaryView(APIView):
         # ---------------------------------------------------------------------
         # 1. Top KPI Metrics
         # ---------------------------------------------------------------------
-        all_premium_aggr = InsuranceRecord.objects.aggregate(
-            total=Coalesce(Sum("total_premium"), Decimal("0.00"), output_field=DecimalField())
+        all_records_balanced = _annotate_policy_balances(InsuranceRecord.objects.all())
+        all_aggr = all_records_balanced.aggregate(
+            total_premium=Coalesce(Sum("total_premium"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
+            total_discount=Coalesce(Sum("discount"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
+            total_outstanding=Coalesce(Sum("policy_outstanding"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
         )
-        all_premium = all_premium_aggr["total"] or Decimal("0.00")
+        all_premium = all_aggr["total_premium"] or Decimal("0.00")
+        all_discount = all_aggr["total_discount"] or Decimal("0.00")
+        all_outstanding_dec = all_aggr["total_outstanding"] or Decimal("0.00")
+        all_outstanding = float(all_outstanding_dec)
 
-        all_discount_aggr = InsuranceRecord.objects.aggregate(
-            total=Coalesce(Sum("discount"), Decimal("0.00"), output_field=DecimalField())
-        )
-        all_discount = all_discount_aggr["total"] or Decimal("0.00")
-
-        all_received_aggr = Payment.objects.aggregate(
-            total=Coalesce(Sum("amount"), Decimal("0.00"), output_field=DecimalField())
+        all_received_aggr = Payment.objects.filter(
+            insurance_record__deleted_at__isnull=True
+        ).aggregate(
+            total=Coalesce(Sum("amount"), Value(Decimal("0.00")), output_field=MONEY_FIELD)
         )
         all_received = all_received_aggr["total"] or Decimal("0.00")
 
-        all_outstanding_dec = max(Decimal("0.00"), all_premium - all_discount - all_received)
-        all_outstanding = float(all_outstanding_dec)
-
         if not is_all_time and start_date and end_date:
-            period_records = InsuranceRecord.objects.filter(policy_start_date__gte=start_date, policy_start_date__lte=end_date)
-
+            # Policy-level metrics use entry_date (when the policy entry was recorded)
+            period_records = _annotate_policy_balances(
+                InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
+            )
             entries_count = period_records.count()
-            period_premium_aggr = period_records.aggregate(
-                total=Coalesce(Sum("total_premium"), Decimal("0.00"), output_field=DecimalField())
+            period_aggr = period_records.aggregate(
+                total_premium=Coalesce(Sum("total_premium"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
+                total_discount=Coalesce(Sum("discount"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
+                total_outstanding=Coalesce(Sum("policy_outstanding"), Value(Decimal("0.00")), output_field=MONEY_FIELD),
             )
-            period_premium = float(period_premium_aggr["total"] or Decimal("0.00"))
+            period_premium = float(period_aggr["total_premium"] or Decimal("0.00"))
+            period_discount = float(period_aggr["total_discount"] or Decimal("0.00"))
+            period_outstanding = float(period_aggr["total_outstanding"] or Decimal("0.00"))
 
-            period_discount_aggr = period_records.aggregate(
-                total=Coalesce(Sum("discount"), Decimal("0.00"), output_field=DecimalField())
-            )
-            period_discount = float(period_discount_aggr["total"] or Decimal("0.00"))
-
-            # Received payments anchored to records whose policy starts in this period (regardless of when paid)
-            period_received_aggr = period_records.aggregate(
-                total=Coalesce(Sum("payments__amount", filter=Q(payments__deleted_at__isnull=True)), Decimal("0.00"), output_field=DecimalField())
+            # Received amount uses actual payment_date (when money was received)
+            period_received_aggr = Payment.objects.filter(
+                payment_date__gte=start_date,
+                payment_date__lte=end_date,
+                insurance_record__deleted_at__isnull=True,
+            ).aggregate(
+                total=Coalesce(Sum("amount"), Value(Decimal("0.00")), output_field=MONEY_FIELD)
             )
             period_received = float(period_received_aggr["total"] or Decimal("0.00"))
-
-            # Outstanding for the records whose policy starts in this period: Total Premium - Discount - Received
-            period_outstanding = float(
-                max(
-                    Decimal("0.00"),
-                    (period_premium_aggr["total"] or Decimal("0.00"))
-                    - (period_discount_aggr["total"] or Decimal("0.00"))
-                    - (period_received_aggr["total"] or Decimal("0.00")),
-                )
-            )
         else:
             entries_count = InsuranceRecord.objects.count()
             period_premium = float(all_premium)
@@ -302,8 +344,8 @@ class DashboardSummaryView(APIView):
             renewed_policy__isnull=True,
         ).count()
         expiring_soon_count = InsuranceRecord.objects.filter(
-            is_active=True,
             renewed_policy__isnull=True,
+            policy_start_date__lte=today,
             policy_expiry_date__gte=today,
             policy_expiry_date__lte=ten_days_later,
         ).count()
@@ -336,18 +378,11 @@ class DashboardSummaryView(APIView):
         # 3. Payment Status Summary (Donut Chart: Paid, Partial, Outstanding)
         # ---------------------------------------------------------------------
         if not is_all_time and start_date and end_date:
-            base_status_records = InsuranceRecord.objects.filter(policy_start_date__gte=start_date, policy_start_date__lte=end_date)
+            base_status_records = InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
         else:
             base_status_records = InsuranceRecord.objects.all()
 
-        records_with_payments = base_status_records.annotate(
-            paid_sum=Coalesce(Sum("payments__amount", filter=Q(payments__deleted_at__isnull=True)), Decimal("0.00"), output_field=DecimalField()),
-            net_prem_annot=Case(
-                When(total_premium__gt=F("discount"), then=F("total_premium") - F("discount")),
-                default=Decimal("0.00"),
-                output_field=DecimalField(),
-            )
-        )
+        records_with_payments = _annotate_policy_balances(base_status_records)
 
         status_aggr = records_with_payments.aggregate(
             paid_count=Count(Case(When(paid_sum__gte=F("net_prem_annot"), total_premium__gt=0, then=1))),
@@ -398,17 +433,19 @@ class DashboardSummaryView(APIView):
         }
 
         # ---------------------------------------------------------------------
-        # 4. Insurance Company-Wise Premium Collection (The requested graph)
+        # 4. Insurance Company-Wise Premium Collection (includes inactive insurers for historical accuracy)
         # ---------------------------------------------------------------------
-        company_records = InsuranceRecord.objects.filter(insurance_company_id=OuterRef("pk"))
+        company_records = _annotate_policy_balances(
+            InsuranceRecord.objects.filter(insurance_company_id=OuterRef("pk"))
+        )
         company_payments = Payment.objects.filter(
             insurance_record__insurance_company_id=OuterRef("pk"),
             insurance_record__deleted_at__isnull=True,
         )
         if not is_all_time and start_date and end_date:
-            company_records = company_records.filter(policy_start_date__range=(start_date, end_date))
+            company_records = company_records.filter(entry_date__range=(start_date, end_date))
             company_payments = company_payments.filter(
-                insurance_record__policy_start_date__range=(start_date, end_date)
+                payment_date__range=(start_date, end_date)
             )
             context_premium = period_premium if period_premium > 0 else 1.0
         else:
@@ -423,13 +460,14 @@ class DashboardSummaryView(APIView):
         payment_totals = company_payments.order_by().values(
             "insurance_record__insurance_company_id"
         ).annotate(total=Sum("amount")).values("total")
-        companies = InsuranceCompany.objects.filter(is_active=True).annotate(
+        companies = InsuranceCompany.objects.all().annotate(
             policy_count=policy_total(Count("pk"), IntegerField()),
-            total_premium_sum=policy_total(Sum("total_premium"), DecimalField()),
-            total_discount_sum=policy_total(Sum("discount"), DecimalField()),
+            total_premium_sum=policy_total(Sum("total_premium"), MONEY_FIELD),
+            total_discount_sum=policy_total(Sum("discount"), MONEY_FIELD),
+            total_outstanding_sum=policy_total(Sum("policy_outstanding"), MONEY_FIELD),
             collected_sum=Coalesce(
-                Subquery(payment_totals, output_field=DecimalField()),
-                Decimal("0.00"), output_field=DecimalField(),
+                Subquery(payment_totals, output_field=MONEY_FIELD),
+                Value(Decimal("0.00")), output_field=MONEY_FIELD,
             ),
         ).order_by("-total_premium_sum", "name")
 
@@ -438,15 +476,16 @@ class DashboardSummaryView(APIView):
             c_prem = float(c.total_premium_sum or Decimal("0.00"))
             c_disc = float(getattr(c, "total_discount_sum", 0) or Decimal("0.00"))
             c_coll = float(c.collected_sum or Decimal("0.00"))
-            c_out = max(0.0, c_prem - c_disc - c_coll)
+            c_out = float(c.total_outstanding_sum or Decimal("0.00"))
             c_share = min(100.0, round((c_prem / context_premium * 100), 1)) if context_premium > 0 else 0.0
             collection_rate = round((c_coll / c_prem * 100), 1) if c_prem > 0 else 0.0
 
-            # Include companies that have policies or were recently active
-            if c.policy_count > 0 or c_prem > 0:
+            # Include any company (active or inactive) with policies, booked premium, or collected payments
+            if c.policy_count > 0 or c_prem > 0 or c_coll > 0:
                 company_wise_summary.append({
                     "company_id": c.id,
                     "company_name": c.name,
+                    "is_active": c.is_active,
                     "policy_count": c.policy_count,
                     "total_premium": c_prem,
                     "discount": c_disc,
@@ -583,7 +622,6 @@ class DashboardNotificationsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        InsuranceRecord.activate_due_scheduled()
         today = timezone.localdate()
 
         # Query strictly policies expiring today (policy_expiry_date == today)

@@ -230,6 +230,168 @@ class InsuranceRecordDiscountValidationTests(TestCase):
         self.assertEqual(self.record.remarks, "Note update on legacy record")
         self.assertEqual(self.record.discount, Decimal("0.00"))
 
+    def test_increasing_discount_on_fully_paid_policy_is_rejected(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="MH12PAID01",
+            vehicle_type="Car",
+        )
+        paid_record = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-PAID-001",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("10000.00"),
+            discount=Decimal("0.00"),
+        )
+        Payment.objects.create(
+            insurance_record=paid_record,
+            amount=Decimal("10000.00"),
+            discount=Decimal("0.00"),
+            payment_method="UPI",
+            payment_date=self.today,
+        )
+
+        # Increasing discount would push net premium (9500) below paid (10000)
+        response = self.client.patch(
+            self._url(paid_record),
+            {"discount": "500.00"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("discount", response.data)
+        paid_record.refresh_from_db()
+        self.assertEqual(paid_record.discount, Decimal("0.00"))
+
+        # Reducing total_premium below paid amount is also rejected
+        resp_prem = self.client.patch(
+            self._url(paid_record),
+            {"total_premium": "9000.00"},
+            format="json",
+        )
+        self.assertEqual(resp_prem.status_code, 400)
+        self.assertIn("total_premium", resp_prem.data)
+
+        # Model clean() also rejects direct save making it overpaid
+        paid_record.discount = Decimal("500.00")
+        with self.assertRaises(Exception):
+            paid_record.save()
+
+    def test_increasing_discount_when_payment_tracks_discount_is_rejected(self):
+        # self.record has premium=10000, discount=500, paid=9500, payment.discount=500
+        # Even on a partially paid policy, diverging policy.discount from payment.discount is blocked
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="MH12TRK001",
+            vehicle_type="Car",
+        )
+        rec = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-TRK-001",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("10000.00"),
+            discount=Decimal("500.00"),
+        )
+        Payment.objects.create(
+            insurance_record=rec,
+            amount=Decimal("2000.00"),
+            discount=Decimal("500.00"),
+            payment_method="Cash",
+            payment_date=self.today,
+        )
+
+        # Detail API exposes payment_discount_total
+        detail = self.client.get(self._url(rec))
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data["payment_discount_total"], "500.00")
+
+        resp = self.client.patch(
+            self._url(rec),
+            {"discount": "1000.00"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Payment History", str(resp.data["discount"][0]))
+
+    def test_legacy_overpaid_record_can_edit_remarks_and_reduce_discount(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="MH12OVR001",
+            vehicle_type="Car",
+        )
+        rec = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-OVR-FIX",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("10000.00"),
+            discount=Decimal("0.00"),
+        )
+        Payment.objects.create(
+            insurance_record=rec,
+            amount=Decimal("10000.00"),
+            discount=Decimal("0.00"),
+            payment_method="Cash",
+            payment_date=self.today,
+        )
+        # Simulate legacy overpayment
+        InsuranceRecord.objects.filter(pk=rec.pk).update(discount=Decimal("500.00"))
+
+        resp_note = self.client.patch(self._url(rec), {"remarks": "audit note"}, format="json")
+        self.assertEqual(resp_note.status_code, 200)
+
+        resp_fix = self.client.patch(self._url(rec), {"discount": "0.00"}, format="json")
+        self.assertEqual(resp_fix.status_code, 200)
+        rec.refresh_from_db()
+        self.assertEqual(rec.discount, Decimal("0.00"))
+
+    def test_activate_due_scheduled_command(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="MH12CMD001",
+            vehicle_type="Car",
+        )
+        old_pol = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-CMD-OLD",
+            entry_date=self.today - timedelta(days=365),
+            policy_start_date=self.today - timedelta(days=365),
+            policy_expiry_date=self.today - timedelta(days=1),
+            total_premium=Decimal("5000.00"),
+            is_active=False,
+        )
+        due_pol = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-CMD-DUE",
+            entry_date=self.today - timedelta(days=10),
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("5000.00"),
+            is_active=False,
+            previous_policy=old_pol,
+        )
+        self.assertFalse(due_pol.is_active)
+
+        out = StringIO()
+        call_command("activate_due_scheduled", stdout=out)
+        due_pol.refresh_from_db()
+        self.assertTrue(due_pol.is_active)
+        self.assertIn("activated successfully", out.getvalue())
+
     def test_check_discount_mismatches_command_is_read_only_and_reports_issues(self):
         # Clean record should not be flagged
         out_clean = StringIO()

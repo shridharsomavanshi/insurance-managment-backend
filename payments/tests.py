@@ -176,3 +176,135 @@ class PaymentUpdateSyncTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("Payment History", str(response.data["discount"][0]))
+
+    def test_edit_payment_respects_policy_level_discount(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="GJ05PL1234",
+            vehicle_type="Car",
+        )
+        policy = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-POLICY-DISC-001",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("10000.00"),
+            discount=Decimal("2000.00"),  # Net payable is 8000.00
+        )
+        pay = Payment.objects.create(
+            insurance_record=policy,
+            amount=Decimal("5000.00"),
+            discount=Decimal("0.00"),  # Discount entered on policy directly
+            payment_method="UPI",
+            payment_date=self.today,
+        )
+
+        # Editing payment above net premium (8000) must fail
+        resp_bad = self.client.patch(
+            self._url(pay),
+            {"amount": "9000.00"},
+            format="json",
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+        self.assertIn("8000.00", str(resp_bad.data["amount"]))
+
+        # Model clean() also rejects exceeding net premium
+        pay.amount = Decimal("9000.00")
+        with self.assertRaises(Exception):
+            pay.clean()
+
+        # Editing payment up to exact net premium (8000) succeeds
+        resp_ok = self.client.patch(
+            self._url(pay),
+            {"amount": "8000.00"},
+            format="json",
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.data["outstanding"], "0.00")
+        self.assertEqual(resp_ok.data["payment_status"], "PAID")
+
+    def test_edit_payment_with_mixed_policy_and_payment_discounts(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="GJ05MX1234",
+            vehicle_type="Car",
+        )
+        policy = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-MIX-DISC-001",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("20000.00"),
+            discount=Decimal("7000.00"),  # 5000 policy-only + 2000 on pay1
+        )
+        Payment.objects.create(
+            insurance_record=policy,
+            amount=Decimal("5000.00"),
+            discount=Decimal("2000.00"),
+            payment_method="Cash",
+            payment_date=self.today,
+        )
+        pay2 = Payment.objects.create(
+            insurance_record=policy,
+            amount=Decimal("5000.00"),
+            discount=Decimal("0.00"),
+            payment_method="UPI",
+            payment_date=self.today,
+        )
+        # Remaining room for pay2 = 20000 - 5000(pay1 amt) - 2000(pay1 disc) - 5000(policy-only) = 8000
+        resp_bad = self.client.patch(
+            self._url(pay2),
+            {"amount": "8500.00"},
+            format="json",
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+        self.assertIn("8000.00", str(resp_bad.data["amount"]))
+
+        resp_ok = self.client.patch(
+            self._url(pay2),
+            {"amount": "8000.00"},
+            format="json",
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.data["outstanding"], "0.00")
+
+    def test_record_payments_endpoint_uses_atomic_sync(self):
+        vehicle2 = Vehicle.objects.create(
+            customer=self.customer,
+            vehicle_number="GJ05AT1234",
+            vehicle_type="Car",
+        )
+        policy = InsuranceRecord.objects.create(
+            customer=self.customer,
+            vehicle=vehicle2,
+            insurance_company=self.company,
+            policy_number="POL-ATOM-001",
+            entry_date=self.today,
+            policy_start_date=self.today,
+            policy_expiry_date=self.today + timedelta(days=364),
+            total_premium=Decimal("10000.00"),
+            discount=Decimal("2000.00"),
+        )
+        # Remaining is 8000
+        resp_bad = self.client.post(
+            f"/api/insurance/records/{policy.pk}/payments/",
+            {"amount": "7000.00", "discount": "2000.00", "payment_method": "UPI", "payment_date": str(self.today)},
+            format="json",
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+
+        resp_ok = self.client.post(
+            f"/api/insurance/records/{policy.pk}/payments/",
+            {"amount": "7000.00", "discount": "1000.00", "payment_method": "UPI", "payment_date": str(self.today)},
+            format="json",
+        )
+        self.assertEqual(resp_ok.status_code, 201)
+        policy.refresh_from_db()
+        self.assertEqual(policy.discount, Decimal("3000.00"))
+        self.assertEqual(policy.outstanding, Decimal("0.00"))
