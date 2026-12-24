@@ -3,6 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -345,6 +346,25 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
 
         return trimmed
 
+    def _validate_discount_against_payments(self, instance, discount):
+        from payments.models import Payment
+
+        payment_discount_total = (
+            Payment.objects.filter(
+                insurance_record_id=instance.pk,
+                deleted_at__isnull=True,
+            ).aggregate(total=Sum("discount"))["total"]
+            or Decimal("0.00")
+        )
+        if discount < payment_discount_total:
+            raise serializers.ValidationError({
+                "discount": (
+                    f"Discount (₹{discount:.2f}) cannot be lower than the total discount "
+                    f"already recorded on payments (₹{payment_discount_total:.2f}). "
+                    "To reduce or remove this discount, edit the payment transaction in Payment History."
+                )
+            })
+
     def validate(self, attrs):
         # Fallback support for insurance_company / insurance_company_id
         insurance_company = attrs.get("insurance_company")
@@ -391,6 +411,9 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
             raise serializers.ValidationError({
                 "discount": f"Discount (₹{discount}) cannot exceed total premium (₹{effective_premium})."
             })
+
+        if self.instance and "discount" in attrs and attrs["discount"] is not None:
+            self._validate_discount_against_payments(self.instance, discount)
 
         # Ensure initial / paid amount (if provided) does not exceed net payable
         raw_init_pay = (
@@ -998,6 +1021,9 @@ class InsuranceRecordCreateUpdateSerializer(SoftDeleteModelSerializer):
             if instance.customer and not instance.customer.alternative_mobile_number and norm_alt:
                 instance.customer.alternative_mobile_number = norm_alt
                 instance.customer.save(update_fields=["alternative_mobile_number", "updated_at"])
+
+        if "discount" in validated_data and validated_data["discount"] is not None:
+            self._validate_discount_against_payments(instance, validated_data["discount"])
 
         # Handle other fields
         return super().update(instance, validated_data)

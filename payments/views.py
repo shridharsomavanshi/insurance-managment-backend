@@ -1,5 +1,6 @@
 from decimal import Decimal
 import logging
+from django.db import transaction
 from django.db.models import (
     Case,
     CharField,
@@ -141,6 +142,79 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 "status": record.payment_status,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        record = InsuranceRecord.objects.select_for_update().get(pk=instance.insurance_record_id)
+        payment = Payment.objects.select_for_update().get(pk=instance.pk)
+        old_discount = payment.discount or Decimal("0.00")
+
+        serializer = self.get_serializer(payment, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+
+        new_record = serializer.validated_data.get("insurance_record")
+        if new_record is not None and new_record.pk != record.pk:
+            raise ValidationError(
+                {"insurance_record_id": "A payment cannot be moved to a different policy."}
+            )
+
+        new_amount = serializer.validated_data.get("amount", payment.amount or Decimal("0.00"))
+        new_discount = serializer.validated_data.get("discount", old_discount)
+
+        total_prem = record.total_premium or Decimal("0.00")
+        other_totals = (
+            Payment.objects.filter(
+                insurance_record_id=record.pk,
+                deleted_at__isnull=True,
+            )
+            .exclude(pk=payment.pk)
+            .aggregate(
+                paid=Coalesce(Sum("amount"), Decimal("0.00")),
+                discount=Coalesce(Sum("discount"), Decimal("0.00")),
+            )
+        )
+        other_paid = other_totals["paid"]
+        other_discount = other_totals["discount"]
+        remaining = max(Decimal("0.00"), total_prem - other_paid - other_discount)
+
+        if (new_amount + new_discount) > remaining:
+            raise ValidationError({
+                "amount": (
+                    f"Payment amount (₹{new_amount:.2f}) plus discount (₹{new_discount:.2f}) "
+                    f"cannot exceed remaining balance (₹{remaining:.2f})."
+                )
+            })
+
+        discount_delta = new_discount - old_discount
+        updated_payment = serializer.save(insurance_record=record)
+
+        if discount_delta != Decimal("0.00"):
+            new_record_discount = max(
+                Decimal("0.00"), (record.discount or Decimal("0.00")) + discount_delta
+            )
+            live_payment_discount = other_discount + new_discount
+            if new_record_discount < live_payment_discount:
+                new_record_discount = live_payment_discount
+            record.discount = new_record_discount
+            record.save(update_fields=["discount", "updated_at"])
+
+        record = InsuranceRecord.objects.prefetch_related("payments").get(pk=record.pk)
+
+        return Response(
+            {
+                "message": "Payment updated successfully.",
+                "data": self.get_serializer(updated_payment).data,
+                "total_paid": f"{record.total_paid:.2f}",
+                "discount": f"{record.discount:.2f}",
+                "net_premium": f"{record.net_premium:.2f}",
+                "outstanding": f"{record.outstanding:.2f}",
+                "payment_status": record.payment_status,
+                "status": record.payment_status,
+            },
+            status=status.HTTP_200_OK,
         )
 
     @action(detail=False, methods=["get"], url_path="history")

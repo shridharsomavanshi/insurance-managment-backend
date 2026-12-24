@@ -74,8 +74,18 @@ class PaymentSerializer(SoftDeleteModelSerializer):
         return value
 
     def validate(self, attrs):
-        amount = attrs.get("amount", Decimal("0.00"))
-        discount = attrs.get("discount", Decimal("0.00"))
+        amount = attrs.get(
+            "amount",
+            self.instance.amount if self.instance is not None else Decimal("0.00"),
+        )
+        discount = attrs.get(
+            "discount",
+            self.instance.discount if self.instance is not None else Decimal("0.00"),
+        )
+        if amount is None:
+            amount = Decimal("0.00")
+        if discount is None:
+            discount = Decimal("0.00")
         if amount <= Decimal("0.00") and discount <= Decimal("0.00"):
             raise serializers.ValidationError({"amount": "Payment amount or discount must be greater than zero."})
         return attrs

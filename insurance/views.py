@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 import logging
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -324,6 +324,62 @@ class InsuranceRecordViewSet(viewsets.ModelViewSet):
             {"message": "Insurance record deleted successfully."},
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=False, methods=["get"], url_path="summary")
+    def summary(self, request):
+        """
+        Return lightweight lifecycle counts across all live insurance records
+        using the same filter definitions as the list endpoint status tabs.
+        """
+        InsuranceRecord.activate_due_scheduled()
+        today = timezone.localdate()
+        ten_days_later = today + timedelta(days=10)
+
+        counts = InsuranceRecord.objects.aggregate(
+            total_count=Count("id", distinct=True),
+            active_count=Count(
+                "id",
+                filter=Q(
+                    is_active=True,
+                    policy_start_date__lte=today,
+                    policy_expiry_date__gte=today,
+                ),
+                distinct=True,
+            ),
+            expiring_soon_count=Count(
+                "id",
+                filter=Q(
+                    is_active=True,
+                    renewed_policy__isnull=True,
+                    policy_expiry_date__gte=today,
+                    policy_expiry_date__lte=ten_days_later,
+                ),
+                distinct=True,
+            ),
+            expired_count=Count(
+                "id",
+                filter=Q(
+                    policy_expiry_date__lt=today,
+                    renewed_policy__isnull=True,
+                ),
+                distinct=True,
+            ),
+            scheduled_count=Count(
+                "id",
+                filter=Q(
+                    is_active=False,
+                    policy_start_date__gt=today,
+                ),
+                distinct=True,
+            ),
+            renewed_count=Count(
+                "id",
+                filter=Q(renewed_policy__isnull=False)
+                & (Q(is_active=False) | Q(policy_expiry_date__lt=today)),
+                distinct=True,
+            ),
+        )
+        return Response(counts, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["get"], url_path="check-duplicate")
     def check_duplicate(self, request):
