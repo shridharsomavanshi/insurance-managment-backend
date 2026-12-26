@@ -173,14 +173,14 @@ def calculate_business_summary(
     range_start = month_slots[0]["start"]
     range_end = month_slots[-1]["end"]
 
-    # Collected payments are bucketed by actual payment_date (excluding soft-deleted policies)
+    # Collected payments are bucketed by their policy's start date (excluding soft-deleted policies)
     payments_in_range = (
         Payment.objects.filter(
-            payment_date__gte=range_start,
-            payment_date__lte=range_end,
+            insurance_record__policy_start_date__gte=range_start,
+            insurance_record__policy_start_date__lte=range_end,
             insurance_record__deleted_at__isnull=True,
         )
-        .values("payment_date", "amount")
+        .values("insurance_record__policy_start_date", "amount")
     )
 
     data_by_month_key = {}
@@ -195,21 +195,23 @@ def calculate_business_summary(
         return data_by_month_key[key]
 
     for p in payments_in_range:
-        p_date = p["payment_date"]
-        key = f"{p_date.year}-{p_date.month:02d}"
+        s_date = p["insurance_record__policy_start_date"]
+        key = f"{s_date.year}-{s_date.month:02d}"
         _ensure_month(key)["collected"] += p["amount"] or Decimal("0.00")
 
-    # Discount and per-policy clamped outstanding are bucketed by policy entry_date
+    # Discount and per-policy clamped outstanding are bucketed by policy_start_date
     records_in_range = (
         _annotate_policy_balances(
-            InsuranceRecord.objects.filter(entry_date__gte=range_start, entry_date__lte=range_end)
+            InsuranceRecord.objects.filter(
+                policy_start_date__gte=range_start, policy_start_date__lte=range_end
+            )
         )
-        .values("entry_date", "discount", "policy_outstanding")
+        .values("policy_start_date", "discount", "policy_outstanding")
     )
 
     for r in records_in_range:
-        e_date = r["entry_date"]
-        key = f"{e_date.year}-{e_date.month:02d}"
+        s_date = r["policy_start_date"]
+        key = f"{s_date.year}-{s_date.month:02d}"
         bucket = _ensure_month(key)
         bucket["discount"] += r["discount"] or Decimal("0.00")
         bucket["outstanding"] += r["policy_outstanding"] or Decimal("0.00")
@@ -306,9 +308,11 @@ class DashboardSummaryView(APIView):
         all_received = all_received_aggr["total"] or Decimal("0.00")
 
         if not is_all_time and start_date and end_date:
-            # Policy-level metrics use entry_date (when the policy entry was recorded)
+            # All period metrics use policy_start_date (when the insurance starts)
             period_records = _annotate_policy_balances(
-                InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
+                InsuranceRecord.objects.filter(
+                    policy_start_date__gte=start_date, policy_start_date__lte=end_date
+                )
             )
             entries_count = period_records.count()
             period_aggr = period_records.aggregate(
@@ -320,10 +324,10 @@ class DashboardSummaryView(APIView):
             period_discount = float(period_aggr["total_discount"] or Decimal("0.00"))
             period_outstanding = float(period_aggr["total_outstanding"] or Decimal("0.00"))
 
-            # Received amount uses actual payment_date (when money was received)
+            # Received amount is everything paid so far on policies starting in the period
             period_received_aggr = Payment.objects.filter(
-                payment_date__gte=start_date,
-                payment_date__lte=end_date,
+                insurance_record__policy_start_date__gte=start_date,
+                insurance_record__policy_start_date__lte=end_date,
                 insurance_record__deleted_at__isnull=True,
             ).aggregate(
                 total=Coalesce(Sum("amount"), Value(Decimal("0.00")), output_field=MONEY_FIELD)
@@ -378,7 +382,9 @@ class DashboardSummaryView(APIView):
         # 3. Payment Status Summary (Donut Chart: Paid, Partial, Outstanding)
         # ---------------------------------------------------------------------
         if not is_all_time and start_date and end_date:
-            base_status_records = InsuranceRecord.objects.filter(entry_date__gte=start_date, entry_date__lte=end_date)
+            base_status_records = InsuranceRecord.objects.filter(
+                policy_start_date__gte=start_date, policy_start_date__lte=end_date
+            )
         else:
             base_status_records = InsuranceRecord.objects.all()
 
@@ -443,9 +449,9 @@ class DashboardSummaryView(APIView):
             insurance_record__deleted_at__isnull=True,
         )
         if not is_all_time and start_date and end_date:
-            company_records = company_records.filter(entry_date__range=(start_date, end_date))
+            company_records = company_records.filter(policy_start_date__range=(start_date, end_date))
             company_payments = company_payments.filter(
-                payment_date__range=(start_date, end_date)
+                insurance_record__policy_start_date__range=(start_date, end_date)
             )
             context_premium = period_premium if period_premium > 0 else 1.0
         else:

@@ -99,14 +99,14 @@ class DashboardReportingFixesTests(TestCase):
         cur_month = next(m for m in resp.data["business_summary"] if m["month_key"] == cur_key)
         self.assertEqual(cur_month["outstanding"], 5000.0)
 
-    def test_collected_and_received_use_payment_date_not_policy_start_date(self):
-        # Policy entered & started last month, paid today
+    def test_collected_and_received_use_policy_start_date_not_payment_date(self):
+        # Policy started last month, but entered and paid today
         last_month_day = self.today.replace(day=1) - timedelta(days=15)
         rec = self._make_record(
             "POL-DATE-1",
             "MH01D0010",
             self.active_company,
-            last_month_day,
+            self.today,
             last_month_day,
             last_month_day + timedelta(days=364),
             "10000.00",
@@ -126,22 +126,32 @@ class DashboardReportingFixesTests(TestCase):
             payment_date=self.today,
         )
 
-        # Today filter: 0 policy entries today, but 7,500 received today
+        # Today filter: no policy starts today, so today's payments are not counted
         today_resp = self.client.get(
             f"/api/dashboard/summary/?start_date={self.today}&end_date={self.today}"
         )
         self.assertEqual(today_resp.status_code, 200)
         self.assertEqual(today_resp.data["kpis"]["today_entries"], 0)
         self.assertEqual(today_resp.data["kpis"]["today_premium"], 0.0)
-        self.assertEqual(today_resp.data["kpis"]["today_received"], 7500.0)
+        self.assertEqual(today_resp.data["kpis"]["today_received"], 0.0)
+        self.assertEqual(today_resp.data["company_wise_summary"], [])
 
-        # Business summary: collected 7,500 in current month, 0 in last month
+        # Filtering on the start date counts the payments made later
+        start_resp = self.client.get(
+            f"/api/dashboard/summary/?start_date={last_month_day}&end_date={last_month_day}"
+        )
+        self.assertEqual(start_resp.data["kpis"]["today_premium"], 10000.0)
+        self.assertEqual(start_resp.data["kpis"]["today_received"], 7500.0)
+        self.assertEqual(start_resp.data["kpis"]["total_outstanding"], 2500.0)
+        self.assertEqual(start_resp.data["company_wise_summary"][0]["premium_collected"], 7500.0)
+
+        # Business summary: collected 7,500 in the start month, 0 in the current month
         cur_key = f"{self.today.year}-{self.today.month:02d}"
         prev_key = f"{last_month_day.year}-{last_month_day.month:02d}"
         bs = {m["month_key"]: m for m in today_resp.data["business_summary"]}
-        self.assertEqual(bs[cur_key]["premium_collected"], 7500.0)
+        self.assertEqual(bs[cur_key]["premium_collected"], 0.0)
         self.assertEqual(bs[cur_key]["outstanding"], 0.0)
-        self.assertEqual(bs[prev_key]["premium_collected"], 0.0)
+        self.assertEqual(bs[prev_key]["premium_collected"], 7500.0)
         self.assertEqual(bs[prev_key]["outstanding"], 2500.0)
 
         # All-time premium is still 10,000 (no JOIN row multiplication from 2 payments)
@@ -150,7 +160,7 @@ class DashboardReportingFixesTests(TestCase):
         self.assertEqual(all_resp.data["kpis"]["total_received"], 7500.0)
         self.assertEqual(all_resp.data["kpis"]["total_outstanding"], 2500.0)
 
-    def test_today_filter_uses_entry_date_not_policy_start_date(self):
+    def test_today_filter_uses_policy_start_date_not_entry_date(self):
         # Entered today, starts in 5 days (future policy_start_date)
         self._make_record(
             "POL-ENTRY-TODAY",
@@ -178,9 +188,9 @@ class DashboardReportingFixesTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data["kpis"]["today_entries"], 1)
-        self.assertEqual(resp.data["kpis"]["today_premium"], 8000.0)
+        self.assertEqual(resp.data["kpis"]["today_premium"], 12000.0)
         self.assertEqual(resp.data["payment_status_summary"]["total_policies"], 1)
-        self.assertEqual(resp.data["company_wise_summary"][0]["total_premium"], 8000.0)
+        self.assertEqual(resp.data["company_wise_summary"][0]["total_premium"], 12000.0)
 
     def test_company_wise_chart_includes_inactive_companies(self):
         rec_active = self._make_record(
